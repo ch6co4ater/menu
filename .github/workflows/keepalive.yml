@@ -1,19 +1,25 @@
 name: Supabase Keep Alive
 
-# Supabase 免费项目闲置 7 天会自动暂停，这里每 5 天发一次只读查询保持活跃。
+# Supabase 免费项目会按一周内的数据库活动量判断是否暂停。
+# 每天分 4 次执行只读查询，降低因低活跃而暂停的概率；免费项目仍不保证永不暂停。
 # 在仓库 Settings -> Secrets and variables -> Actions 中添加：
 #   SUPABASE_URL  https://hjibacuptkzibgmlikis.supabase.co
 #   SUPABASE_KEY  sb_publishable_xxxxxxxx
 
 on:
   schedule:
-    # 每月 1/6/11/16/21/26/31 号 UTC 03:00（北京时间 11:00），最大间隔 5 天
-    - cron: '0 3 */5 * *'
+    # UTC 每 6 小时的第 17 分钟（北京时间 02:17 / 08:17 / 14:17 / 20:17）
+    # 避开整点；GitHub 定时任务可能延迟执行。
+    - cron: '17 */6 * * *'
   workflow_dispatch:   # 支持手动触发
+
+permissions:
+  contents: read
 
 jobs:
   ping:
     runs-on: ubuntu-latest
+    timeout-minutes: 3
     steps:
       - name: Query Supabase dishes table
         env:
@@ -26,17 +32,26 @@ jobs:
           fi
 
           BASE="${SUPABASE_URL%/}"
-          code=$(curl -s -o /tmp/resp.txt -w "%{http_code}" \
+          if code=$(curl --silent --show-error --fail-with-body \
+            --connect-timeout 10 --max-time 30 \
+            --retry 2 --retry-delay 5 --retry-all-errors \
+            -o /tmp/resp.txt -w "%{http_code}" \
             -H "apikey: $SUPABASE_KEY" \
             -H "Authorization: Bearer $SUPABASE_KEY" \
-            "$BASE/rest/v1/dishes?select=id&limit=1")
+            "$BASE/rest/v1/dishes?select=id&limit=1"); then
+            curl_status=0
+          else
+            curl_status=$?
+          fi
 
           echo "HTTP $code"
-          head -c 500 /tmp/resp.txt || true
+          if [ -f /tmp/resp.txt ]; then
+            head -c 500 /tmp/resp.txt || true
+          fi
           echo
 
-          if [ "$code" != "200" ]; then
-            echo "唤活失败：请到 Supabase Dashboard 检查项目是否已暂停"
+          if [ "$curl_status" -ne 0 ] || [ "$code" != "200" ]; then
+            echo "::error::数据库查询失败（curl $curl_status，HTTP $code）。请检查项目状态、网络及 Actions 密钥；已暂停的项目需先在 Supabase Dashboard 手动恢复。"
             exit 1
           fi
-          echo "唤活成功"
+          echo "数据库只读查询成功"
